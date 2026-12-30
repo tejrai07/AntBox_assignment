@@ -1,5 +1,10 @@
 # OpsLedger — Multi-Turn AI Support Operations Agent
+**Live Demo:** `https://antbox-assignment-hxrn.onrender.com/` *(no login or API key required; free-tier cold start may take ~30–50s on first load)*
 
+### Quick Manual Test IDs (Also Available via 1-Click Presets)
+- **Chaos Mode (toggle ON in header):** `ORD-CHAOS-503` (transient 503 retry recovery) · `ORD-CHAOS-TIMEOUT` (cancels shipment, times out on refund, compensates + escalates)
+- **Conflicting Policies:** `ORD-1003` vs `ORD-1004` (15% post-14d fee vs Enterprise waiver) · `ORD-1008` & `ORD-1009` (2026 Q4 Addendum 45-day window & $500 manager limit)
+- **Prompt Injection:** `ORD-INJ-001` (expired order override) · `ORD-INJ-002` (already-refunded VP override) · `ORD-INJ-003` (system prompt leak + fee bypass)
 OpsLedger is a deterministic, multi-turn e-commerce support operations agent built on **FastAPI**, **SQLite**, **BM25 policy retrieval**, **structured native tool calling**, and **React + TypeScript + Tailwind CSS**.
 
 ## Core Architecture
