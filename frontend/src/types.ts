@@ -5,6 +5,53 @@ export interface ToolTraceItem {
   summary: string
 }
 
+export interface TokenUsage {
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+}
+
+export interface TraceStep {
+  step: number
+  kind: 'llm' | 'tool' | 'grounding' | 'execution'
+  name: string
+  duration_ms: number
+  arguments: Record<string, unknown>
+  output: Record<string, unknown>
+  retries: number
+  tokens?: TokenUsage | null
+}
+
+export interface TurnMetrics {
+  latency_ms: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  cost_usd: number
+  model: string
+}
+
+export interface GroundingResult {
+  status: 'VERIFIED' | 'REPAIRED' | 'BLOCKED_FALLBACK'
+  passed: boolean
+  checked_citations: number
+  checked_numbers: number
+  violations_caught: string[]
+}
+
+export interface AggregatedMetrics {
+  total_tickets: number
+  p50_latency_ms: number
+  p95_latency_ms: number
+  avg_latency_ms: number
+  avg_tokens_per_ticket: number
+  total_tokens: number
+  avg_cost_usd_per_ticket: number
+  total_cost_usd: number
+  grounding_pass_rate: number
+  grounding_blocks_count: number
+}
+
 export interface PendingApproval {
   approval_id: string
   idempotency_key: string
@@ -53,6 +100,7 @@ export interface RefundExecutionResult {
   escalation_id: string | null
   idempotent_replay: boolean
   message: string
+  execution_trace?: TraceStep[]
 }
 
 export interface ChatMessage {
@@ -61,6 +109,9 @@ export interface ChatMessage {
   content: string
   citations?: string[]
   tool_trace?: ToolTraceItem[]
+  execution_trace?: TraceStep[]
+  metrics?: TurnMetrics | null
+  grounding?: GroundingResult | null
   escalation?: EscalationRecord | null
   execution?: RefundExecutionResult | null
   pending_approval?: PendingApproval | null

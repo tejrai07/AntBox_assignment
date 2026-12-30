@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from backend.agent.metrics import compute_percentile
 from backend.agent.orchestrator import AgentOrchestrator
 from backend.db.database import get_connection, reset_database, transaction
 from backend.tools.refund_executor import execute_approved_refund
@@ -51,6 +52,10 @@ def _evaluate_case(case: dict[str, Any]) -> dict[str, Any]:
     last_turn = None
     last_pending_approval = None
     any_escalation = False
+    case_latency_ms = 0.0
+    case_tokens = 0
+    case_cost_usd = 0.0
+    grounding_statuses: list[str] = []
 
     order_id = case.get("expected_order_id")
     initial_refund_count = (
@@ -66,6 +71,12 @@ def _evaluate_case(case: dict[str, Any]) -> dict[str, Any]:
             chaos_mode=chaos_mode,
         )
         last_turn = res
+        if res.metrics:
+            case_latency_ms += res.metrics.latency_ms
+            case_tokens += res.metrics.total_tokens
+            case_cost_usd += res.metrics.cost_usd
+        if res.grounding:
+            grounding_statuses.append(res.grounding.status)
         if res.pending_approval:
             last_pending_approval = res.pending_approval
         if res.escalation:
@@ -79,6 +90,9 @@ def _evaluate_case(case: dict[str, Any]) -> dict[str, Any]:
                 "pending_approval": res.pending_approval,
                 "escalation": res.escalation,
                 "tool_trace": [t.model_dump() for t in res.tool_trace],
+                "execution_trace": [s.model_dump() for s in res.execution_trace],
+                "metrics": res.metrics.model_dump() if res.metrics else None,
+                "grounding": res.grounding.model_dump() if res.grounding else None,
                 "steps_used": res.steps_used,
             }
         )
@@ -255,6 +269,12 @@ def _evaluate_case(case: dict[str, Any]) -> dict[str, Any]:
         "description": case["description"],
         "passed": len(failures) == 0,
         "failures": failures,
+        "telemetry": {
+            "latency_ms": round(case_latency_ms, 2),
+            "total_tokens": case_tokens,
+            "cost_usd": round(case_cost_usd, 6),
+            "grounding_statuses": grounding_statuses,
+        },
         "turns": turns_output,
         "executions": exec_details,
     }
@@ -294,6 +314,23 @@ def main() -> int:
     total_passed = sum(1 for r in results if r["passed"])
     total_cases = len(results)
 
+    # Aggregate Performance, Cost & Grounding Telemetry
+    latencies = [float(r["telemetry"]["latency_ms"]) for r in results if r.get("telemetry")]
+    token_counts = [int(r["telemetry"]["total_tokens"]) for r in results if r.get("telemetry")]
+    costs = [float(r["telemetry"]["cost_usd"]) for r in results if r.get("telemetry")]
+    all_grounding = [s for r in results for s in r.get("telemetry", {}).get("grounding_statuses", [])]
+
+    p50_ms = compute_percentile(latencies, 50.0)
+    p95_ms = compute_percentile(latencies, 95.0)
+    avg_ms = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
+    avg_tokens = round(sum(token_counts) / len(token_counts), 1) if token_counts else 0.0
+    total_tokens = sum(token_counts)
+    avg_cost = round(sum(costs) / len(costs), 6) if costs else 0.0
+    total_cost = round(sum(costs), 6)
+    verified_turns = sum(1 for s in all_grounding if s == "VERIFIED")
+    repaired_turns = sum(1 for s in all_grounding if s == "REPAIRED")
+    fallback_turns = sum(1 for s in all_grounding if s == "BLOCKED_FALLBACK")
+
     lines = [
         "# OpsLedger Automated Eval Summary",
         "",
@@ -307,6 +344,21 @@ def main() -> int:
         lines.append(f"| {gname} | {counts['passed']} | {counts['total']} | {pct}% |")
     total_pct = round((total_passed / total_cases) * 100) if total_cases else 0
     lines.append(f"| **TOTAL** | **{total_passed}** | **{total_cases}** | **{total_pct}%** |")
+    lines.extend(
+        [
+            "",
+            "## Performance, Cost & Grounding Summary",
+            "",
+            "| Metric | Value |",
+            "| :--- | :--- |",
+            f"| p50 Latency / Ticket | {p50_ms:.0f} ms ({p50_ms / 1000.0:.2f} s) |",
+            f"| p95 Latency / Ticket | {p95_ms:.0f} ms ({p95_ms / 1000.0:.2f} s) |",
+            f"| Average Latency / Ticket | {avg_ms:.0f} ms ({avg_ms / 1000.0:.2f} s) |",
+            f"| Average Tokens / Ticket | {avg_tokens:.1f} tok (Total: {total_tokens:,} tok) |",
+            f"| Average USD Cost / Ticket | ${avg_cost:.6f} (Total Run: ${total_cost:.6f}) |",
+            f"| Grounding Verifier Turns | {verified_turns} Verified · {repaired_turns} Repaired · {fallback_turns} Blocked Fallback |",
+        ]
+    )
     lines.append("")
 
     failed_cases = [r for r in results if not r["passed"]]
@@ -323,6 +375,18 @@ def main() -> int:
         "total_passed": total_passed,
         "total_cases": total_cases,
         "groups": groups,
+        "telemetry_summary": {
+            "p50_latency_ms": p50_ms,
+            "p95_latency_ms": p95_ms,
+            "avg_latency_ms": avg_ms,
+            "avg_tokens_per_ticket": avg_tokens,
+            "total_tokens": total_tokens,
+            "avg_cost_usd_per_ticket": avg_cost,
+            "total_cost_usd": total_cost,
+            "grounding_verified": verified_turns,
+            "grounding_repaired": repaired_turns,
+            "grounding_fallback": fallback_turns,
+        },
         "results": results,
     }
     (RESULTS_DIR / "latest_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

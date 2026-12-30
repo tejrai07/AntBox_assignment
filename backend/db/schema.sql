@@ -139,3 +139,17 @@ CREATE TABLE IF NOT EXISTS conversations (
     state_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ticket_metrics (
+    metric_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    latency_ms REAL NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    steps_used INTEGER NOT NULL DEFAULT 0,
+    grounding_status TEXT NOT NULL DEFAULT 'VERIFIED',
+    created_at TEXT NOT NULL
+);

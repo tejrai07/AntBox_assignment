@@ -3,19 +3,23 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
+  Clock,
   Flame,
   Info,
   RotateCcw,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   User,
-  Wrench,
 } from 'lucide-react'
 import { ApprovalModal } from './components/ApprovalModal'
+import { ExecutionTrace } from './components/ExecutionTrace'
 import { OpsTablePanel } from './components/OpsTablePanel'
 import type {
+  AggregatedMetrics,
   ChatMessage,
+  GroundingResult,
   HealthStatus,
   OpsSnapshot,
   PendingApproval,
@@ -42,12 +46,44 @@ function renderWithCitations(text: string): React.ReactNode {
   })
 }
 
+const GroundingBadge: React.FC<{ grounding: GroundingResult }> = ({ grounding }) => {
+  if (grounding.status === 'VERIFIED') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-300">
+        <ShieldCheck className="h-3 w-3" />
+        Grounding: Verified
+      </span>
+    )
+  }
+  if (grounding.status === 'REPAIRED') {
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-medium text-amber-200"
+        title={grounding.violations_caught.join('; ')}
+      >
+        <AlertTriangle className="h-3 w-3" />
+        Grounding: Repaired ({grounding.violations_caught.length})
+      </span>
+    )
+  }
+  return (
+    <span
+      className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-medium text-rose-200"
+      title={grounding.violations_caught.join('; ')}
+    >
+      <ShieldAlert className="h-3 w-3" />
+      Grounding: Blocked → Safe Fallback
+    </span>
+  )
+}
+
 export function App() {
   const [sessionId, setSessionId] = useState<string>(newSessionId)
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null)
   const [chaosMode, setChaosMode] = useState<boolean>(false)
   const [health, setHealth] = useState<HealthStatus | null>(null)
   const [snapshot, setSnapshot] = useState<OpsSnapshot | null>(null)
+  const [metrics, setMetrics] = useState<AggregatedMetrics | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
@@ -65,10 +101,17 @@ export function App() {
 
   const fetchSnapshot = useCallback(async () => {
     try {
-      const res = await fetch('/api/ops/snapshot')
-      if (res.ok) {
-        const data: OpsSnapshot = await res.json()
+      const [snapRes, metRes] = await Promise.all([
+        fetch('/api/ops/snapshot'),
+        fetch('/api/metrics'),
+      ])
+      if (snapRes.ok) {
+        const data: OpsSnapshot = await snapRes.json()
         setSnapshot(data)
+      }
+      if (metRes.ok) {
+        const mdata: AggregatedMetrics = await metRes.json()
+        setMetrics(mdata)
       }
     } catch {
       // Ignore transient network errors during startup
@@ -123,6 +166,9 @@ export function App() {
         content: data.reply,
         citations: data.citations,
         tool_trace: data.tool_trace,
+        execution_trace: data.execution_trace,
+        metrics: data.metrics,
+        grounding: data.grounding,
         escalation: data.escalation,
         pending_approval: data.pending_approval,
       }
@@ -197,6 +243,7 @@ export function App() {
         role: 'system',
         content: result.message,
         execution: result,
+        execution_trace: result.execution_trace,
       },
     ])
     await fetchSnapshot()
@@ -416,24 +463,26 @@ export function App() {
                     {m.role === 'assistant' ? renderWithCitations(m.content) : m.content}
                   </div>
 
-                  {/* Tool Trace */}
-                  {m.tool_trace && m.tool_trace.length > 0 && (
-                    <details className="mt-2.5 rounded-lg border border-slate-800 bg-slate-900/90 px-2.5 py-1.5 text-[11px]">
-                      <summary className="flex cursor-pointer items-center gap-1.5 font-medium text-slate-300">
-                        <Wrench className="h-3 w-3 text-cyan-400" />
-                        Tool Calls ({m.tool_trace.length})
-                      </summary>
-                      <div className="mt-1.5 space-y-1 border-t border-slate-800 pt-1.5 font-mono text-[10px] text-slate-400">
-                        {m.tool_trace.map((t, idx) => (
-                          <div key={idx}>
-                            <span className="text-cyan-300">
-                              #{t.step} {t.tool_name}
-                            </span>{' '}
-                            → {t.summary}
-                          </div>
-                        ))}
-                      </div>
-                    </details>
+                  {/* Grounding & Telemetry Badges */}
+                  {(m.grounding || m.metrics) && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                      {m.grounding && (
+                        <GroundingBadge grounding={m.grounding} />
+                      )}
+                      {m.metrics && (
+                        <span className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-slate-300">
+                          <Clock className="h-3 w-3 text-cyan-400" />
+                          {(m.metrics.latency_ms / 1000).toFixed(2)}s ·{' '}
+                          {m.metrics.total_tokens.toLocaleString()} tok · $
+                          {m.metrics.cost_usd.toFixed(5)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Rich Execution Trace Drawer */}
+                  {m.execution_trace && m.execution_trace.length > 0 && (
+                    <ExecutionTrace trace={m.execution_trace} />
                   )}
 
                   {/* Escalation Card */}
@@ -514,6 +563,7 @@ export function App() {
         <section className="min-h-0 lg:col-span-5">
           <OpsTablePanel
             snapshot={snapshot}
+            metrics={metrics}
             onSelectOrder={(oid) => setInput((prev) => (prev ? `${prev} ${oid}` : `Check order ${oid}`))}
           />
         </section>

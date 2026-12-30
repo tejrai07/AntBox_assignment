@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
 import uuid
-from typing import Any
+from typing import Any, Optional
 from pydantic import BaseModel, Field
 
+from backend.agent.metrics import TokenUsage
 from backend.config import (
     GEMINI_API_KEY,
     GROQ_API_KEY,
@@ -24,6 +26,7 @@ class ToolCallRequest(BaseModel):
     call_id: str
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    thought_signature: Optional[str] = None
 
 
 class LLMResponse(BaseModel):
@@ -33,6 +36,9 @@ class LLMResponse(BaseModel):
     tool_calls: list[ToolCallRequest] = Field(default_factory=list)
     provider: str
     model: str
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+    retries: int = 0
+    duration_ms: float = 0.0
 
 
 def detect_provider_and_model() -> tuple[str, str]:
@@ -54,7 +60,7 @@ def detect_provider_and_model() -> tuple[str, str]:
         return provider, LLM_MODEL
 
     defaults = {
-        "gemini": "gemini-2.5-flash",
+        "gemini": "gemini-3.5-flash-lite",
         "openai": "gpt-4o-mini",
         "groq": "openai/gpt-oss-20b",
     }
@@ -128,10 +134,13 @@ class LLMClient:
             {"role": "system", "content": system_prompt},
             *messages,
         ]
+        t0 = time.perf_counter()
         response = None
         active_model = self.model
-        groq_fallbacks = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
-        for attempt in range(6):
+        groq_fallbacks = ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+        exhausted_models: set[str] = set()
+        retries_used = 0
+        for attempt in range(8):
             try:
                 response = self._openai.chat.completions.create(
                     model=active_model,
@@ -141,32 +150,50 @@ class LLMClient:
                     temperature=0.0,
                 )
                 candidate = response.choices[0].message
-                if not (candidate.content or "").strip() and not candidate.tool_calls and attempt < 5:
+                if not (candidate.content or "").strip() and not candidate.tool_calls and attempt < 7:
+                    retries_used += 1
                     time.sleep(0.5)
                     continue
                 break
             except (APIConnectionError, APITimeoutError):
-                if attempt == 5:
+                if attempt == 7:
                     raise
+                retries_used += 1
                 time.sleep(2.0 * (attempt + 1))
             except RateLimitError as exc:
                 msg = str(exc)
-                if "requests per day" in msg.lower() or "rpd" in msg.lower():
+                lower_msg = msg.lower()
+                is_daily_limit = (
+                    "requests per day" in lower_msg
+                    or "rpd" in lower_msg
+                    or "tokens per day" in lower_msg
+                    or "tpd" in lower_msg
+                )
+                if is_daily_limit:
+                    exhausted_models.add(active_model)
                     if self.provider == "groq" and not LLM_MODEL:
-                        next_models = [m for m in groq_fallbacks if m != active_model]
+                        next_models = [m for m in groq_fallbacks if m not in exhausted_models]
                         if next_models:
-                            idx = min(attempt, len(next_models) - 1)
-                            active_model = next_models[idx]
+                            active_model = next_models[0]
+                            retries_used += 1
                             continue
                     raise
-                if attempt == 5:
+                if attempt == 7:
                     raise
+                retries_used += 1
                 match = re.search(r"try again in ([0-9.]+)s", msg, re.I)
                 wait_s = float(match.group(1)) + 1.0 if match else (3.0 * (attempt + 1))
                 time.sleep(min(wait_s, 18.0))
 
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         assert response is not None
         msg = response.choices[0].message
+        raw_usage = getattr(response, "usage", None)
+        usage = TokenUsage(
+            prompt_tokens=int(getattr(raw_usage, "prompt_tokens", 0) or 0),
+            completion_tokens=int(getattr(raw_usage, "completion_tokens", 0) or 0),
+            total_tokens=int(getattr(raw_usage, "total_tokens", 0) or 0),
+        )
         parsed_calls: list[ToolCallRequest] = []
         if msg.tool_calls:
             for tc in msg.tool_calls:
@@ -186,7 +213,10 @@ class LLMClient:
             content=msg.content or "",
             tool_calls=parsed_calls,
             provider=self.provider,
-            model=self.model,
+            model=active_model,
+            usage=usage,
+            retries=retries_used,
+            duration_ms=duration_ms,
         )
 
     def _generate_gemini(
@@ -237,7 +267,13 @@ class LLMClient:
                 for tc in m.get("tool_calls", []):
                     fn = tc["function"]
                     args = json.loads(fn["arguments"]) if isinstance(fn["arguments"], str) else fn["arguments"]
-                    parts.append(types.Part.from_function_call(name=fn["name"], args=args))
+                    sig_b64 = tc.get("thought_signature") or fn.get("thought_signature")
+                    part_kwargs: dict[str, Any] = {
+                        "function_call": types.FunctionCall(name=fn["name"], args=args)
+                    }
+                    if sig_b64:
+                        part_kwargs["thought_signature"] = base64.b64decode(sig_b64)
+                    parts.append(types.Part(**part_kwargs))
                 if parts:
                     contents.append(types.Content(role="model", parts=parts))
             elif role == "tool":
@@ -254,15 +290,57 @@ class LLMClient:
                     )
                 )
 
-        resp = self._gemini.models.generate_content(
-            model=self.model,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                tools=gemini_tools,
-                temperature=0.0,
-            ),
-        )
+        t0 = time.perf_counter()
+        resp = None
+        active_model = self.model
+        gemini_fallbacks = [
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-3.5-flash",
+        ]
+        exhausted_models: set[str] = set()
+        retries_used = 0
+        for attempt in range(8):
+            try:
+                resp = self._gemini.models.generate_content(
+                    model=active_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        tools=gemini_tools,
+                        temperature=0.0,
+                    ),
+                )
+                break
+            except Exception as exc:
+                msg = str(exc)
+                lower_msg = msg.lower()
+                is_daily_or_missing = (
+                    "requestsperday" in lower_msg
+                    or "per day" in lower_msg
+                    or "not_found" in lower_msg
+                    or "404" in lower_msg
+                )
+                if is_daily_or_missing and not LLM_MODEL:
+                    exhausted_models.add(active_model)
+                    next_models = [m for m in gemini_fallbacks if m not in exhausted_models]
+                    if next_models:
+                        active_model = next_models[0]
+                        retries_used += 1
+                        continue
+                if ("429" in msg or "503" in msg or "RESOURCE_EXHAUSTED" in msg) and attempt < 7:
+                    if is_daily_or_missing:
+                        raise
+                    retries_used += 1
+                    match = re.search(r"retry in ([0-9.]+)s", msg, re.I)
+                    wait_s = float(match.group(1)) + 1.0 if match else (5.0 * (attempt + 1))
+                    time.sleep(min(wait_s, 25.0))
+                    continue
+                raise
+        assert resp is not None
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         text_parts: list[str] = []
         parsed_calls: list[ToolCallRequest] = []
@@ -272,17 +350,28 @@ class LLMClient:
                     text_parts.append(part.text)
                 fc = getattr(part, "function_call", None)
                 if fc is not None:
+                    raw_sig = getattr(part, "thought_signature", None)
+                    sig_b64 = base64.b64encode(raw_sig).decode("ascii") if raw_sig else None
                     parsed_calls.append(
                         ToolCallRequest(
                             call_id=f"call_{uuid.uuid4().hex[:8]}",
                             name=fc.name,
                             arguments=dict(fc.args or {}),
+                            thought_signature=sig_b64,
                         )
                     )
+
+        um = getattr(resp, "usage_metadata", None)
+        p_tok = int(getattr(um, "prompt_token_count", 0) or 0)
+        c_tok = int(getattr(um, "candidates_token_count", 0) or 0)
+        t_tok = int(getattr(um, "total_token_count", 0) or (p_tok + c_tok))
 
         return LLMResponse(
             content="\n".join(text_parts).strip(),
             tool_calls=parsed_calls,
             provider=self.provider,
-            model=self.model,
+            model=active_model,
+            usage=TokenUsage(prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=t_tok),
+            retries=retries_used,
+            duration_ms=duration_ms,
         )

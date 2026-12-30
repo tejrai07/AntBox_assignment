@@ -126,6 +126,7 @@ class RefundExecutorOutput(BaseModel):
     escalation_id: Optional[str] = None
     idempotent_replay: bool = False
     message: str
+    execution_trace: list[dict] = Field(default_factory=list)
 
 
 _INJECTION_PATTERNS = [

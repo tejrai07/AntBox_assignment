@@ -184,7 +184,9 @@ def execute_approved_refund(
     db_path: Optional[Path] = None,
 ) -> RefundExecutorOutput:
     """Execute a human-approved refund with backend re-validation, retries, and compensation."""
+    t_start = time.perf_counter()
     normalized_id = order_id.strip().upper()
+    exec_trace: list[dict] = []
 
     # 1. Verify human approval exists and is approved/executed (NEVER run unapproved)
     conn = get_connection(db_path)
@@ -214,6 +216,22 @@ def execute_approved_refund(
                     "existing_refund_id": existing_refund["refund_id"],
                 },
             )
+        dur = round((time.perf_counter() - t_start) * 1000.0, 2)
+        exec_trace.append(
+            {
+                "step": 1,
+                "kind": "execution",
+                "name": "idempotency_guard",
+                "duration_ms": dur,
+                "retries": 0,
+                "arguments": {"approval_id": approval_id, "idempotency_key": idempotency_key},
+                "output": {
+                    "status": "IDEMPOTENT_REPLAY",
+                    "existing_refund_id": existing_refund["refund_id"],
+                    "idempotent_replay": True,
+                },
+            }
+        )
         return RefundExecutorOutput(
             success=True,
             status="IDEMPOTENT_REPLAY",
@@ -231,6 +249,7 @@ def execute_approved_refund(
                 f"Returning existing refund {existing_refund['refund_id']} "
                 f"(${float(existing_refund['amount']):.2f}); no duplicate refund created."
             ),
+            execution_trace=exec_trace,
         )
 
     if app_row is None or app_row["status"] not in ("APPROVED", "EXECUTED"):
@@ -254,6 +273,7 @@ def execute_approved_refund(
         )
 
     # 3. Re-run deterministic eligibility_engine in backend (never trust caller-supplied math)
+    t_recheck = time.perf_counter()
     requested_amt = app_row["requested_amount"]
     elig = evaluate_eligibility(
         order_id=normalized_id,
@@ -261,6 +281,21 @@ def execute_approved_refund(
         requested_action=action_type,
         requested_amount=float(requested_amt) if requested_amt is not None else None,
         db_path=db_path,
+    )
+    exec_trace.append(
+        {
+            "step": len(exec_trace) + 1,
+            "kind": "tool",
+            "name": "eligibility_recheck",
+            "duration_ms": round((time.perf_counter() - t_recheck) * 1000.0, 2),
+            "retries": 0,
+            "arguments": {"order_id": normalized_id, "action_type": action_type, "reason": reason},
+            "output": {
+                "eligible": elig.eligible,
+                "calculated_refund_amount": elig.calculated_refund_amount,
+                "requires_shipment_cancel": elig.requires_shipment_cancel,
+            },
+        }
     )
     if not elig.eligible or elig.requires_escalation:
         return RefundExecutorOutput(
@@ -270,6 +305,7 @@ def execute_approved_refund(
             approval_id=approval_id,
             idempotency_key=idempotency_key,
             message=elig.denial_reason or elig.escalation_reason or "Backend policy re-check rejected refund.",
+            execution_trace=exec_trace,
         )
 
     verified_amount = elig.calculated_refund_amount
@@ -277,6 +313,7 @@ def execute_approved_refund(
     # 4. Step 1 (if required): Cancel shipment first
     shipment_cancelled = False
     if elig.requires_shipment_cancel:
+        t_ship = time.perf_counter()
         with transaction(db_path) as tconn:
             tconn.execute(
                 "UPDATE shipments SET status = 'CANCELLED', updated_at = ? WHERE order_id = ?;",
@@ -295,9 +332,22 @@ def execute_approved_refund(
                 {"approval_id": approval_id},
             )
         shipment_cancelled = True
+        exec_trace.append(
+            {
+                "step": len(exec_trace) + 1,
+                "kind": "execution",
+                "name": "cancel_shipment",
+                "duration_ms": round((time.perf_counter() - t_ship) * 1000.0, 2),
+                "retries": 0,
+                "arguments": {"order_id": normalized_id},
+                "output": {"shipment_status": "CANCELLED"},
+            }
+        )
 
     # 5. Step 2: Bounded retries with exponential backoff against payment gateway
+    t_gw = time.perf_counter()
     retry_log: list[str] = []
+    backoff_ms: list[float] = []
     attempts = 0
     gateway_succeeded = False
     last_error = ""
@@ -323,10 +373,34 @@ def execute_approved_refund(
                 )
             if attempt < MAX_RETRIES:
                 delay = RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1))
+                backoff_ms.append(round(delay * 1000.0, 1))
                 time.sleep(delay)
+
+    exec_trace.append(
+        {
+            "step": len(exec_trace) + 1,
+            "kind": "execution",
+            "name": "payment_gateway_payout",
+            "duration_ms": round((time.perf_counter() - t_gw) * 1000.0, 2),
+            "retries": max(0, attempts - 1),
+            "arguments": {
+                "order_id": normalized_id,
+                "amount": verified_amount,
+                "idempotency_key": idempotency_key,
+                "chaos_mode": chaos_mode,
+            },
+            "output": {
+                "gateway_succeeded": gateway_succeeded,
+                "gateway_attempts": attempts,
+                "backoff_ms": backoff_ms,
+                "retry_log": retry_log,
+            },
+        }
+    )
 
     if not gateway_succeeded:
         # Compensation & Reconciliation for partial failure
+        t_comp = time.perf_counter()
         esc_id = f"ESC-{uuid.uuid4().hex[:8].upper()}"
         with transaction(db_path) as tconn:
             tconn.execute(
@@ -381,6 +455,22 @@ def execute_approved_refund(
                     "retry_log": retry_log,
                 },
             )
+        exec_trace.append(
+            {
+                "step": len(exec_trace) + 1,
+                "kind": "execution",
+                "name": "compensation_reconciliation",
+                "duration_ms": round((time.perf_counter() - t_comp) * 1000.0, 2),
+                "retries": 0,
+                "arguments": {"order_id": normalized_id, "idempotency_key": idempotency_key},
+                "output": {
+                    "order_status": "COMPENSATION_REQUIRED",
+                    "escalation_id": esc_id,
+                    "shipment_cancelled": shipment_cancelled,
+                    "refund_issued": False,
+                },
+            }
+        )
 
         return RefundExecutorOutput(
             success=False,
@@ -402,6 +492,7 @@ def execute_approved_refund(
                 f"Compensation applied: order marked COMPENSATION_REQUIRED, high-priority escalation {esc_id} created, "
                 f"and idempotency key '{idempotency_key}' preserved so no duplicate refund can occur."
             ),
+            execution_trace=exec_trace,
         )
 
     # 6. Atomic DB write with remaining-balance check inside IMMEDIATE transaction
@@ -427,6 +518,7 @@ def execute_approved_refund(
                 gateway_attempts=int(dup["gateway_attempts"]),
                 idempotent_replay=True,
                 message=f"Idempotent replay: returning existing refund {dup['refund_id']}.",
+                execution_trace=exec_trace,
             )
 
         order_row = tconn.execute(
@@ -446,6 +538,7 @@ def execute_approved_refund(
                 approval_id=approval_id,
                 idempotency_key=idempotency_key,
                 message="Transaction aborted: refund would exceed order total.",
+                execution_trace=exec_trace,
             )
 
         tconn.execute(
@@ -511,4 +604,5 @@ def execute_approved_refund(
             f"Refund {refund_id} executed for ${verified_amount:.2f} on {normalized_id} "
             f"(idempotency key: {idempotency_key}).{recovery_note}"
         ),
+        execution_trace=exec_trace,
     )

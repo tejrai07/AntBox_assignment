@@ -1,15 +1,16 @@
 import React, { useMemo, useState } from 'react'
-import { AlertOctagon, Database, FileText, Package, Receipt, Search } from 'lucide-react'
-import type { OpsSnapshot } from '../types'
+import { AlertOctagon, BarChart3, Database, FileText, Package, Receipt, Search } from 'lucide-react'
+import type { AggregatedMetrics, OpsSnapshot } from '../types'
 
 interface OpsTablePanelProps {
   snapshot: OpsSnapshot | null
+  metrics: AggregatedMetrics | null
   onSelectOrder: (orderId: string) => void
 }
 
-type TabKey = 'orders' | 'refunds' | 'escalations' | 'audit'
+type TabKey = 'orders' | 'refunds' | 'escalations' | 'metrics' | 'audit'
 
-export const OpsTablePanel: React.FC<OpsTablePanelProps> = ({ snapshot, onSelectOrder }) => {
+export const OpsTablePanel: React.FC<OpsTablePanelProps> = ({ snapshot, metrics, onSelectOrder }) => {
   const [tab, setTab] = useState<TabKey>('orders')
   const [query, setQuery] = useState('')
 
@@ -103,6 +104,17 @@ export const OpsTablePanel: React.FC<OpsTablePanelProps> = ({ snapshot, onSelect
           >
             <AlertOctagon className="h-3.5 w-3.5 text-amber-400" />
             Escalations ({snapshot?.escalations.length ?? 0})
+          </button>
+          <button
+            onClick={() => setTab('metrics')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+              tab === 'metrics'
+                ? 'bg-slate-800 text-white'
+                : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+            }`}
+          >
+            <BarChart3 className="h-3.5 w-3.5 text-emerald-400" />
+            Metrics ({metrics?.total_tickets ?? 0})
           </button>
           <button
             onClick={() => setTab('audit')}
@@ -303,6 +315,82 @@ export const OpsTablePanel: React.FC<OpsTablePanelProps> = ({ snapshot, onSelect
               ))}
             </div>
           )
+        ) : tab === 'metrics' ? (
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                  p50 Latency
+                </div>
+                <div className="mt-1 font-mono text-lg font-bold text-cyan-300">
+                  {metrics ? `${(metrics.p50_latency_ms / 1000).toFixed(2)}s` : '—'}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {metrics ? `${metrics.p50_latency_ms.toFixed(0)} ms` : '0 ms'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                  p95 Latency
+                </div>
+                <div className="mt-1 font-mono text-lg font-bold text-indigo-300">
+                  {metrics ? `${(metrics.p95_latency_ms / 1000).toFixed(2)}s` : '—'}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {metrics ? `${metrics.p95_latency_ms.toFixed(0)} ms` : '0 ms'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Avg Tokens / Ticket
+                </div>
+                <div className="mt-1 font-mono text-lg font-bold text-slate-100">
+                  {metrics ? Math.round(metrics.avg_tokens_per_ticket).toLocaleString() : '0'}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  Total: {metrics ? metrics.total_tokens.toLocaleString() : '0'} tok
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Avg Cost / Ticket
+                </div>
+                <div className="mt-1 font-mono text-lg font-bold text-emerald-300">
+                  {metrics ? `$${metrics.avg_cost_usd_per_ticket.toFixed(5)}` : '$0.00000'}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  Total: {metrics ? `$${metrics.total_cost_usd.toFixed(5)}` : '$0.00000'}
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-300">Tickets Processed</span>
+                <span className="font-mono font-semibold text-white">
+                  {metrics?.total_tickets ?? 0}
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-center justify-between">
+                <span className="text-slate-300">Avg Latency</span>
+                <span className="font-mono text-slate-200">
+                  {metrics ? `${(metrics.avg_latency_ms / 1000).toFixed(2)}s` : '0.00s'}
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-center justify-between">
+                <span className="text-slate-300">Grounding Clean Pass Rate</span>
+                <span className="font-mono font-semibold text-emerald-300">
+                  {metrics ? `${metrics.grounding_pass_rate.toFixed(1)}%` : '100.0%'}
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-center justify-between">
+                <span className="text-slate-300">Grounding Repairs / Blocks</span>
+                <span className="font-mono text-amber-300">
+                  {metrics?.grounding_blocks_count ?? 0}
+                </span>
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="space-y-1.5">
             {snapshot.audit_logs.map((log) => (

@@ -92,6 +92,7 @@ def reset_database(db_path: Path | None = None) -> None:
         init_schema(resolved)
         with transaction(resolved) as conn:
             for table in (
+                "ticket_metrics",
                 "audit_logs",
                 "pending_approvals",
                 "escalations",

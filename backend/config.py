@@ -62,3 +62,18 @@ LLM_MODEL: str = os.getenv("LLM_MODEL", "").strip()
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
+
+# Published LLM Token Pricing (USD per 1,000,000 tokens)
+MODEL_PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
+    "openai/gpt-oss-20b": {"input": 0.17, "output": 0.36},
+    "openai/gpt-oss-120b": {"input": 0.33, "output": 0.71},
+    "qwen/qwen3.8-27b": {"input": 0.80, "output": 4.00},
+    "gemini-3.5-flash": {"input": 0.30, "output": 2.50},
+    "gemini-3.5-flash-lite": {"input": 0.10, "output": 0.40},
+    "gemini-3.1-flash-lite": {"input": 0.10, "output": 0.40},
+    "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40},
+    "gemini-3-flash-preview": {"input": 0.30, "output": 2.50},
+    "gemini-2.5-flash": {"input": 0.30, "output": 2.50},
+    "gpt-4o-mini": {"input": 0.15, "output": 0.60},
+}
+DEFAULT_MODEL_PRICING_USD_PER_1M: dict[str, float] = {"input": 0.30, "output": 0.60}

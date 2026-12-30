@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.agent.llm_client import detect_provider_and_model
+from backend.agent.metrics import get_aggregated_metrics
 from backend.agent.orchestrator import AgentOrchestrator, AgentTurnResult
 from backend.config import BASE_DIR, get_reference_date
 from backend.db.database import ensure_seeded, get_connection, reset_database, transaction
@@ -235,6 +236,12 @@ def ops_snapshot() -> dict[str, Any]:
         "pending_approvals": [dict(r) for r in app_rows],
         "audit_logs": [dict(r) for r in audit_rows],
     }
+
+
+@app.get("/api/metrics")
+def ops_metrics() -> dict[str, Any]:
+    ensure_seeded()
+    return get_aggregated_metrics()
 
 
 @app.post("/api/ops/reset")
