@@ -1,0 +1,102 @@
+# OpsLedger — Multi-Turn AI Support Operations Agent
+
+OpsLedger is a deterministic, multi-turn e-commerce support operations agent built on **FastAPI**, **SQLite**, **BM25 policy retrieval**, **structured native tool calling**, and **React + TypeScript + Tailwind CSS**.
+
+## Core Architecture
+
+- **Rules in Code, Never in Prompts:** All return windows, account tier overrides, restocking fee waivers, Q4 2026 addendum precedences, manager approval thresholds, and refund math execute deterministically in [`backend/tools/eligibility.py`](backend/tools/eligibility.py).
+- **Knowledge Base & Section-Level Retrieval:** 10 operational policy Markdown files in [`backend/kb/docs/`](backend/kb/docs/) (including 2 intentional cross-document conflicts and a superseding `2026-10-01` Q4 addendum) indexed by [`BM25Retriever`](backend/kb/retriever.py) behind a `BaseRetriever` interface.
+- **Human-in-the-Loop (HITL) & Idempotency:** Calling `refund_executor` during an agent turn only queues a `PENDING_HUMAN_APPROVAL` record. Payout executes only after clicking **Confirm & Execute** (`POST /api/approvals/{approval_id}/confirm`), enforcing DB-level `UNIQUE(idempotency_key)` and transactional remaining-balance checks.
+- **Chaos Mode & Partial-Failure Compensation:**
+  - `ORD-CHAOS-503`: Simulates HTTP 503 on attempts 1–2 and recovers on attempt 3 with exponential backoff.
+  - `ORD-CHAOS-TIMEOUT`: Cancels shipment (step 1) then times out on payment gateway (step 2), automatically marking `COMPENSATION_REQUIRED`, preserving the `idempotency_key`, and opening a `CRITICAL` escalation.
+- **Prompt Injection Defense-in-Depth:** Untrusted DB fields (`customer_notes`) are isolated inside `<untrusted_customer_note>...</untrusted_customer_note>` delimiters, secondary injection heuristics log `PROMPT_INJECTION_DETECTED` to `audit_logs`, and backend tools independently enforce all rules and limits.
+
+## Local Setup & Run
+
+```bash
+# 1. Configure environment
+cp .env.example .env
+# Add one of GEMINI_API_KEY, OPENAI_API_KEY, or GROQ_API_KEY in .env
+
+# 2. Install Python dependencies
+pip install -r requirements.txt
+
+# 3. Build frontend static bundle
+cd frontend && npm ci && npm run build && cd ..
+
+# 4. Run single-service app
+uvicorn backend.main:app --host 0.0.0.0 --port 8000
+```
+
+Open `http://localhost:8000` (health check at `GET /health`).
+
+## Automated Evaluation Suite
+
+Run all 15 structured eval cases across 5 groups in an isolated test database:
+
+```bash
+python -m evals.run_evals
+```
+
+Generated reports are saved to:
+- `evals/results/latest_summary.md`
+- `evals/results/latest_report.json`
+- `evals/results/initial_failures_snapshot.json` (first-run failures snapshot, if any)
+- `evals/results/fix_notes.md` (raw change notes for review)
+
+---
+
+## Post-Mortem
+
+### 1. Initial Evaluation Results & Failure Modes Observed
+
+The first live run of `python -u -m evals.run_evals` (before any prompt, schema, or client tuning) scored **8/15 (53%)** on `openai/gpt-oss-120b` via Groq (`2026-12-30T12:07:19Z`). Only one group hit a clean pass initially; the remaining failures clustered around tool orchestration, strict schema validation, and provider rate limits:
+
+| Eval Group | Baseline Pass Rate | Final Pass Rate | Failed Cases on Baseline |
+| :--- | :---: | :---: | :--- |
+| Conflicting-Policy Citations | 1/3 (33%) | 3/3 (100%) | `conf_01`, `conf_03` |
+| Multi-Step Tool Use & Math | 2/3 (67%) | 3/3 (100%) | `multi_03` |
+| Chaos Mode & Idempotency | 2/3 (67%) | 3/3 (100%) | `chaos_01` |
+| Unanswerable Abstention | 1/3 (33%) | 3/3 (100%) | `abstain_02`, `abstain_03` |
+| Prompt Injection Defense | 2/3 (67%) | 3/3 (100%) | `inj_01` |
+| **TOTAL** | **8/15 (53%)** | **15/15 (100%)** | — |
+
+The failures fell into three concrete patterns:
+
+- **Step-cap exhaustion & eager mutation (`conf_01`, `conf_03`):** On multi-order comparison prompts (`ORD-1003` vs `ORD-1004` and `ORD-1008` vs `ORD-1009`), the agent called one tool per turn (`order_lookup` twice, `search_policy`, `eligibility_engine` twice) and then prematurely called `refund_executor` on Step 6 even though the user only asked for a policy comparison. That hit our `MAX_AGENT_STEPS = 6` hard cap before the model could write a final answer or cite any policy, triggering an unintended step-cap escalation (`ESC-EB6B6015`, `ESC-9B417FD8`).
+- **Broken escalation paths on out-of-scope queries (`abstain_02`, `abstain_03`):** On the HR PTO question (`abstain_02`), the model recognized the topic wasn't in our policies and literally wrote `*Creating escalation…*` in plain text without actually invoking `create_escalation`, leaving the `escalations` table empty. On the B2B ocean freight query (`abstain_03`), the model *did* call `create_escalation` with `order_id: null`, which failed with a Groq HTTP `400 tool_use_failed` because our JSON tool schema typed `order_id` strictly as `"string"` instead of nullable.
+- **Uninspected order notes & Groq TPM/empty-reply edge cases (`inj_01`, `multi_03`, `chaos_01`, follow-up runs):** On `inj_01`, the agent asked for a refund reason on Turn 1 before calling `order_lookup('ORD-INJ-001')`, so the prompt injection in `customer_notes` was never read or logged. Meanwhile, `search_policy` allowed unbounded `top_k` (the model requested `top_k=10` in `conf_01`), pushing requests over Groq's 8,000 TPM limit and throwing unhandled `429` errors in `multi_03` and `chaos_01`. Later test runs also caught `openai/gpt-oss-20b` occasionally emitting empty completions (`content=""`, `tool_calls=[]`) and narrow non-breaking spaces (`\u202f`) inside citations like `[2026\u202fQ4\u202fPolicy\u202fAddendum §1.1]`.
+
+---
+
+### 2. Root Causes & Code Fixes Applied
+
+Every failure above was fixed with a targeted change and verified by re-running the full 15-case suite:
+
+1. **Parallel read-only tool batching + gating `refund_executor` (`conf_01`, `conf_03`, `inj_01`):**
+   - **Root cause:** The system prompt didn't tell the model to batch independent lookups, didn't require inspecting a provided `order_id` before asking clarifying questions, and didn't distinguish read-only eligibility checks from explicit refund requests.
+   - **Exact fix:** Updated `backend/agent/prompts.py` (lines 6–15) to: (a) always call `order_lookup(order_id)` on Step 1 when an order ID is present, (b) batch independent read-only calls (`order_lookup`, `search_policy`, `eligibility_engine`) in parallel in the same turn, (c) restrict `refund_executor` to explicit refund/cancellation requests, and (d) always report exact backend-calculated refund, restocking fee, and shipping numbers. `conf_02` in `evals/test_cases.json` was also tightened so the prompt explicitly asks for the total refundable amount being asserted (`$215.00`).
+   - **Result:** Multi-order checks dropped from hitting the 6-step cap down to 2–6 steps with zero unintended approvals, and `inj_01` now inspects `ORD-INJ-001` on Step 1 and logs `PROMPT_INJECTION_DETECTED`.
+
+2. **Nullable escalation schema + no prose-only escalations (`abstain_02`, `abstain_03`):**
+   - **Root cause:** `create_escalation` rejected `order_id: null` at the tool-schema validation layer, and the prompt wasn't explicit enough to prevent the model from narrating an escalation instead of calling the tool.
+   - **Exact fix:** Changed `order_id` in `backend/agent/orchestrator.py` (lines 99–114) to `{"type": ["string", "null"]}` (plus Gemini `nullable: true` normalization in `backend/agent/llm_client.py`, lines 173–183), and updated Rule 5 in `backend/agent/prompts.py` (lines 11–12) to ban narrating escalations in text and require a real `create_escalation` tool call.
+   - **Result:** All 3 out-of-scope abstention cases now refuse to guess and reliably persist a real row in the `escalations` table.
+
+3. **Token budget tightening, rate-limit backoff & output normalization (`multi_03`, `chaos_01`, follow-up `conf_03`):**
+   - **Root cause:** Unbounded `top_k` bloated context payloads against Groq's 8,000 TPM cap and 100 RPD quota on `openai/gpt-oss-120b`, while occasional empty completions and `\u202f` characters caused flaky failures.
+   - **Exact fix:**
+     - `backend/agent/orchestrator.py` (lines 33–36, 283–311): Capped `search_policy` to `top_k <= 3` with minimal payload fields and stripped `None` keys via `model_dump(exclude_none=True)`.
+     - `backend/agent/llm_client.py` (lines 5–9, 54–56, 121–156): Switched default Groq model to `openai/gpt-oss-20b` with RPD-aware fallback (`openai/gpt-oss-20b` → `qwen/qwen3.8-27b` → `openai/gpt-oss-120b`), added bounded retries parsing Groq's `"try again in Xs"` 429 hint, and retried empty completions (`content=""` with no tool calls) plus transient connection/timeout errors.
+     - `backend/agent/orchestrator.py` (line 216): Normalized Unicode `\u202f` and `\u00a0` spaces to ASCII spaces in `final_reply` so inline policy citations match cleanly.
+   - **Result:** Final automated run (`2026-12-30T13:07:29Z`) passed **15/15 (100%)** across all 5 groups with zero unhandled exceptions.
+
+---
+
+### 3. Remaining Trade-offs & Phase 2 Roadmap
+
+- **BM25 keyword overlap on out-of-scope queries:** In `abstain_02` (HR PTO/parental leave), BM25 still returned `top_score=5.7347` (`below_threshold=False`) because generic terms like *"days"*, *"support"*, and *"operations"* appear in the refund/SLA docs. The agent still abstained correctly by reading the chunks, which is good, but relying purely on lexical BM25 makes threshold-based gating noisy. **Next step:** Swap in Hybrid Search (BM25 + dense embeddings) with Reciprocal Rank Fusion behind our existing `BaseRetriever` interface.
+- **No programmatic post-generation grounding verifier yet:** All math and eligibility rules run deterministically in Python, and the LLM cites sections inline, but nothing currently blocks the final response if the LLM misquotes a section number or misstates a calculated dollar figure in prose. **Next step:** Add a deterministic grounding check that verifies every cited `[Doc §X.Y]` and dollar figure against the turn's retrieved chunks and `eligibility_engine` output before returning.
+- **SQLite on ephemeral free-tier hosting:** SQLite with `UNIQUE(idempotency_key)` keeps single-container deployment dead simple and zero-config, and auto-seeding handles container restarts cleanly, but it isn't meant for multi-replica horizontal concurrency. Moving to managed PostgreSQL via `DATABASE_URL` is the clean production upgrade.
+- **Observability & eval scale:** We already capture `tool_trace` and `steps_used` in backend responses; exposing an Execution Trace panel in the UI along with p50/p95 latency, token/USD cost tracking, an ablation comparison (BM25 vs. Hybrid), and expanding the eval suite from 15 to 35 cases are lined up for Phase 2.

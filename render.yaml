@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: opsledger
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: LLM_PROVIDER
+        value: "auto"
+      - key: LLM_MODEL
+        value: ""
+      - key: OPSLEDGER_REFERENCE_DATE
+        value: "2026-12-30"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
